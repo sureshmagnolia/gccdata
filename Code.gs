@@ -14,7 +14,6 @@ const SHEET_CLASSES = "Classes";
 const SHEET_STUDENTS = "Students";
 const SHEET_SESSIONS = "AttendanceSessions";
 const SHEET_RECORDS = "AttendanceRecords";
-const SHEET_LOG_COLUMNAR = "Log1"; // Columnar Register Sheet (Original format)
 
 // Legacy Sheet Names (for migration)
 const LEGACY_STUDENT_DB = "StudentDB";
@@ -377,14 +376,13 @@ function setupDatabase() {
   let studentsSheet = ss.getSheetByName(SHEET_STUDENTS);
   if (!studentsSheet) {
     studentsSheet = ss.insertSheet(SHEET_STUDENTS);
-    studentsSheet.getRange(1, 1, 1, 7).setValues([["StudentId", "RegNo", "Name", "ClassId", "RollNo", "Status", "Department"]]).setFontWeight("bold");
+    studentsSheet.getRange(1, 1, 1, 9).setValues([["StudentId", "RegNo", "Name", "ClassId", "RollNo", "Status", "Department", "JoinedOn", "LeftOn"]]).setFontWeight("bold");
     studentsSheet.setFrozenRows(1);
     results.push("Created Students sheet.");
   } else {
-    // Ensure Department column exists for Minor / MDC courses
-    if (studentsSheet.getLastColumn() < 7 || studentsSheet.getRange(1, 7).getValue().toString().trim() === "") {
-      studentsSheet.getRange(1, 7).setValue("Department").setFontWeight("bold");
-      results.push("Verified Department column in Students sheet.");
+    // Ensure Department (Minor / MDC) and JoinedOn / LeftOn (enrollment window) columns exist
+    if (ensureStudentEnrollmentColumns(studentsSheet)) {
+      results.push("Added Department / JoinedOn / LeftOn columns to Students sheet.");
     }
     // Verify and heal all canonical botany class rosters (ensures roll #1 to end are present & active)
     try {
@@ -448,25 +446,8 @@ function setupDatabase() {
     results.push("Created AttendanceRecords sheet.");
   }
 
-  // 7. Setup Log1 (Columnar Register Sheet)
-  let logSheet = ss.getSheetByName(SHEET_LOG_COLUMNAR);
-  if (!logSheet) {
-    logSheet = ss.insertSheet(SHEET_LOG_COLUMNAR);
-    logSheet.getRange(1, 1, 1, 4).setValues([["Register No", "Name", "Roll No", "Class"]]).setFontWeight("bold");
-    logSheet.setFrozenRows(1);
-    logSheet.setFrozenColumns(4);
-    results.push("Created Log1 columnar register sheet.");
-  }
-
-  // 8. Setup Dedicated Per-Class Columnar Sheets (e.g. Log_FYUG_S2, Log_FYUG_S4, Log_FYUG_S6)
-  try {
-    if (typeof ensureAllClassColumnarSheets === 'function') {
-      ensureAllClassColumnarSheets(ss);
-      results.push("Initialized dedicated per-class columnar sheets (Log_FYUG_S2, Log_FYUG_S4, Log_FYUG_S6).");
-    }
-  } catch (clsLogInitErr) {
-    results.push("Note: Dedicated per-class sheets will initialize on first app load.");
-  }
+  // Attendance is stored only in AttendanceSessions + AttendanceRecords (absentees/lates only).
+  // The old Log1 / Log_<class> register sheets are no longer written; registers are generated on demand.
 
   Logger.log("Setup complete:\n" + results.join("\n"));
   try {

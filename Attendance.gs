@@ -538,6 +538,10 @@ function parseStudentSheetRow(r) {
     : (r[3] !== undefined && r[3] !== null ? r[3].toString().trim() : '');
   const status = (isSevenCol ? (r[5] || '') : (r[4] || '')).toString().trim();
   const department = (isSevenCol ? (r[6] || '') : (r[5] || '')).toString().trim();
+  // Enrollment window (columns after Department): JoinedOn is the first day the student counts,
+  // LeftOn is the first day they no longer count. Blank means "no limit".
+  const joinedOn = formatGasDate(isSevenCol ? r[7] : r[6]);
+  const leftOn = formatGasDate(isSevenCol ? r[8] : r[7]);
 
   if (rollNo && !isNaN(Number(rollNo))) {
     const num = Number(rollNo);
@@ -557,13 +561,60 @@ function parseStudentSheetRow(r) {
     rollNo: rollNo,
     status: status,
     department: department,
+    joinedOn: joinedOn,
+    leftOn: leftOn,
     regCol: isSevenCol ? 2 : 1,
     nameCol: isSevenCol ? 3 : 2,
     classCol: isSevenCol ? 4 : 3,
     rollCol: isSevenCol ? 5 : 4,
     statusCol: isSevenCol ? 6 : 5,
-    deptCol: isSevenCol ? 7 : 6
+    deptCol: isSevenCol ? 7 : 6,
+    joinedCol: isSevenCol ? 8 : 7,
+    leftCol: isSevenCol ? 9 : 8
   };
+}
+
+/**
+ * Today's date as YYYY-MM-DD in the script timezone.
+ * @returns {string}
+ */
+function todayGasDate() {
+  return formatGasDate(new Date());
+}
+
+/**
+ * True when a session date (YYYY-MM-DD) falls inside a student's enrollment window.
+ * Absence-only storage treats "no record" as Present, so sessions outside this window
+ * must not be counted at all for that student.
+ * @param {string} dateStr
+ * @param {{joinedOn?: string, leftOn?: string}} student
+ * @returns {boolean}
+ */
+function isWithinEnrollment(dateStr, student) {
+  if (!dateStr || !student) return true;
+  if (student.joinedOn && dateStr < student.joinedOn) return false;
+  if (student.leftOn && dateStr >= student.leftOn) return false;
+  return true;
+}
+
+/**
+ * Ensures the Students sheet header has the Department, JoinedOn and LeftOn columns.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} studentsSheet
+ * @returns {boolean} true if the header was changed
+ */
+function ensureStudentEnrollmentColumns(studentsSheet) {
+  if (!studentsSheet) return false;
+  const header = studentsSheet.getRange(1, 1, 1, 9).getValues()[0];
+  const wanted = { 7: "Department", 8: "JoinedOn", 9: "LeftOn" };
+  let changed = false;
+  Object.keys(wanted).forEach(col => {
+    const c = Number(col);
+    if ((header[c - 1] || '').toString().trim() !== wanted[c]) {
+      studentsSheet.getRange(1, c).setValue(wanted[c]).setFontWeight("bold");
+      changed = true;
+    }
+  });
+  return changed;
 }
 
 /**
@@ -635,6 +686,7 @@ function autoHealCanonicalRosters(ss) {
         studentsSheet.getRange(1, 1, 1, 7).setValues([["StudentId", "RegNo", "Name", "ClassId", "RollNo", "Status", "Department"]]).setFontWeight("bold");
       }
     }
+    ensureStudentEnrollmentColumns(studentsSheet);
 
     // Auto-heal misaligned header row in AttendanceRecords sheet
     const recordsSheet = ss.getSheetByName(SHEET_RECORDS);
@@ -738,6 +790,8 @@ function reactivateStudent(studentId, classId, authToken) {
     const p = parseStudentSheetRow(data[i]);
     if ((p.studentId === studentId || p.regNoUpper === studentId.toUpperCase()) && (!targetClassNorm || p.classNorm === targetClassNorm)) {
       studentsSheet.getRange(i + 2, p.statusCol).setValue("Active");
+      // Undo of a removal: clear LeftOn so the student counts again from their JoinedOn date.
+      studentsSheet.getRange(i + 2, p.leftCol).setValue("");
       clearCanonicalStudentRemoved(p.regNo);
       return {
         success: true,
@@ -768,11 +822,6 @@ function getAppMetadata(authToken) {
       autoHealCanonicalRosters(ss);
     } catch (healErr) {
       Logger.log("Non-critical error in autoHealCanonicalRosters in getAppMetadata: " + healErr);
-    }
-    try {
-      ensureAllClassColumnarSheets(ss);
-    } catch (sheetInitErr) {
-      Logger.log("Non-critical error ensuring class columnar sheets in getAppMetadata: " + sheetInitErr);
     }
 
     // Auto-sync Google Sheet permissions for all registered active users when Admin opens the app
@@ -1011,6 +1060,8 @@ function getStudentsByClass(classId, includeInactive) {
           name: p.name,
           rollNo: p.rollNo,
           department: p.department,
+          joinedOn: p.joinedOn,
+          leftOn: p.leftOn,
           status: p.status || 'Active',
           isInactive: !isActive
         });
@@ -1269,19 +1320,8 @@ function recordAttendanceSession(payload) {
       });
     }
 
-    // 3. Simultaneously sync to Columnar Register Sheets (Dedicated per-class sheet + Log1)
-    try {
-      syncSessionToColumnarLog(ss, {
-        dateString: dateString,
-        period: period,
-        classId: classId,
-        subject: subject,
-        facultyEmail: facultyEmail,
-        records: records
-      });
-    } catch (colErr) {
-      Logger.log("Non-critical error syncing to columnar registers: " + colErr.toString());
-    }
+    // AttendanceSessions + AttendanceRecords are the only stored copy. Registers (PDF / report)
+    // are built from them on demand, so nothing else is written here.
 
     const exceptionCount = inPlaceUpdates.length + rowsToAppend.length;
     return {
@@ -1391,7 +1431,11 @@ function getSessionForEditing(classId, dateString, period, authToken) {
   const allClassStudents = getStudentsByClass(classId, true);
   const sessionStudents = allClassStudents.filter(s => {
     const key = s.studentId || s.regNo;
-    return !s.isInactive || recordedStudentKeys.has(key) || recordedStudentKeys.has(s.regNo) || recordedStudentKeys.has(s.studentId);
+    if (!s.isInactive) return true;
+    if (recordedStudentKeys.has(key) || recordedStudentKeys.has(s.regNo) || recordedStudentKeys.has(s.studentId)) return true;
+    // Inactive students who were always present have no records; keep them if they were enrolled
+    // (and had a LeftOn date) during any of the selected periods.
+    return !!s.leftOn && matchingSessions.some(sess => isWithinEnrollment(sess.date, s));
   });
 
   // Under Option A (Exception-Only Storage), any student without an explicit exception row (A/L) defaults to 'P'
@@ -1448,26 +1492,6 @@ function importClassRoster(className, studentsList, authToken) {
     classesSheet.appendRow([classId, className, "General", "Active"]);
   }
 
-  // If reactivating an archived class that already had an attendance register sheet, safely archive the old sheet
-  if (wasArchived) {
-    try {
-      const classSheetName = getClassLogSheetName(classId, className);
-      const existingClassSheet = ss.getSheetByName(classSheetName);
-      if (existingClassSheet && existingClassSheet.getLastColumn() >= 5) {
-        const dateTag = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Kolkata", "yyyy_MM");
-        let archiveName = `${classSheetName}_Archived_${dateTag}`;
-        let counter = 1;
-        while (ss.getSheetByName(archiveName)) {
-          archiveName = `${classSheetName}_Archived_${dateTag}_${counter++}`;
-        }
-        existingClassSheet.setName(archiveName.substring(0, 50));
-        Logger.log(`Archived previous batch columnar sheet upon new batch import: ${classSheetName} -> ${archiveName}`);
-      }
-    } catch (impArchErr) {
-      Logger.log("Non-critical error archiving existing sheet on import: " + impArchErr);
-    }
-  }
-
   // 2. Upsert Students with immutable studentIds
   const existingStudentData = studentsSheet.getDataRange().getValues();
   const studentKeyToRowMap = new Map();
@@ -1491,7 +1515,14 @@ function importClassRoster(className, studentsList, authToken) {
         // Existing student: preserve their permanent StudentId, update RegNo/Name/Class/RollNo/Department
         const rowIdx = studentKeyToRowMap.get(regNo);
         const existingStudentId = existingStudentData[rowIdx - 1][0] || ("STU_" + Utilities.getUuid().replace(/-/g, '').substring(0, 10).toUpperCase());
+        const prevRow = existingStudentData[rowIdx - 1];
+        const prevClass = (prevRow[3] || '').toString().trim().toLowerCase();
         studentsSheet.getRange(rowIdx, 1, 1, 7).setValues([[existingStudentId, regNo, name, classId, rollNo, "Active", department]]);
+        // Re-imported as Active: no longer "left". If they moved into this class, they count from today.
+        studentsSheet.getRange(rowIdx, 9).setValue("");
+        if (prevClass && prevClass !== classId.toLowerCase()) {
+          studentsSheet.getRange(rowIdx, 8).setValue(todayGasDate());
+        }
       } else {
         // New student: generate permanent system UUID
         const newStudentId = "STU_" + Utilities.getUuid().replace(/-/g, '').substring(0, 10).toUpperCase();
@@ -1502,20 +1533,6 @@ function importClassRoster(className, studentsList, authToken) {
 
   if (newStudentsToAppend.length > 0) {
     studentsSheet.getRange(studentsSheet.getLastRow() + 1, 1, newStudentsToAppend.length, 7).setValues(newStudentsToAppend);
-  }
-
-  // Keep Log1 columnar register updated with imported students
-  try {
-    ensureColumnarLogStudents(ss);
-  } catch (logErr) {
-    Logger.log("Non-critical error syncing imported students to Log1: " + logErr.toString());
-  }
-
-  // Ensure dedicated per-class columnar register is created/synchronized for new batch
-  try {
-    ensureClassColumnarLogSheet(ss, classId, className);
-  } catch (clsLogErr) {
-    Logger.log("Non-critical error syncing imported students to class columnar sheet: " + clsLogErr.toString());
   }
 
   return {
@@ -1596,23 +1613,6 @@ function updateStudentDetails(studentId, newRegNo, newName, newRollNo, newDepart
     return { success: false, message: "Student record not found." };
   }
 
-  // Also update Log1 (Columnar register) so student details stay consistent
-  try {
-    const logSheet = ss.getSheetByName(SHEET_LOG_COLUMNAR);
-    if (logSheet && logSheet.getLastRow() >= 2) {
-      const lData = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 3).getValues();
-      for (let r = 0; r < lData.length; r++) {
-        const lReg = lData[r][0] ? lData[r][0].toString().trim() : '';
-        if (lReg === oldRegNo || lReg === newRegNo) {
-          logSheet.getRange(r + 2, 1, 1, 3).setValues([[newRegNo, newName, newRollNo]]);
-          break;
-        }
-      }
-    }
-  } catch (logErr) {
-    Logger.log("Non-critical error updating student in Log1: " + logErr.toString());
-  }
-
   return {
     success: true,
     message: `Student "${newName}" (${newRegNo}) successfully updated. Past attendance remains 100% intact.`,
@@ -1675,6 +1675,7 @@ function addNewStudent(classId, regNo, name, rollNo, department, authToken) {
           studentsSheet.getRange(rowNum, p.nameCol).setValue(name);
           studentsSheet.getRange(rowNum, p.rollCol).setValue(rollNo);
           studentsSheet.getRange(rowNum, p.statusCol).setValue("Active");
+          studentsSheet.getRange(rowNum, p.leftCol).setValue("");
           if (p.isSevenCol) {
             studentsSheet.getRange(rowNum, p.deptCol).setValue(department);
           }
@@ -1690,13 +1691,9 @@ function addNewStudent(classId, regNo, name, rollNo, department, authToken) {
 
   // Generate new UUID key
   const newStudentId = "STU_" + Utilities.getUuid().replace(/-/g, '').substring(0, 10).toUpperCase();
-  studentsSheet.appendRow([newStudentId, regNo, name, classId, rollNo, "Active", department]);
-
-  try {
-    ensureColumnarLogStudents(ss);
-  } catch (logErr) {
-    Logger.log("Non-critical error syncing to Log1: " + logErr);
-  }
+  // A student added to an existing class counts from today; earlier periods are not counted for them.
+  // To backdate, edit JoinedOn in the Students sheet.
+  studentsSheet.appendRow([newStudentId, regNo, name, classId, rollNo, "Active", department, todayGasDate(), ""]);
 
   return {
     success: true,
@@ -1737,6 +1734,9 @@ function removeStudent(studentId, classId, authToken) {
   const data = studentsSheet.getRange(2, 1, studentsSheet.getLastRow() - 1, Math.max(studentsSheet.getLastColumn(), 7)).getValues();
   let foundRow = -1;
   let foundStatusCol = 6;
+  let foundLeftCol = 9;
+  let foundClassNorm = '';
+  let foundEnrollment = {};
   let studentName = '';
   let regNo = '';
 
@@ -1745,6 +1745,9 @@ function removeStudent(studentId, classId, authToken) {
     if ((p.studentId === studentId || p.regNoUpper === studentId.toUpperCase()) && (!targetClassNorm || p.classNorm === targetClassNorm)) {
       foundRow = i + 2;
       foundStatusCol = p.statusCol;
+      foundLeftCol = p.leftCol;
+      foundClassNorm = p.classNorm;
+      foundEnrollment = { joinedOn: p.joinedOn, leftOn: p.leftOn };
       regNo = p.regNo;
       studentName = p.name || p.regNo;
       break;
@@ -1770,23 +1773,16 @@ function removeStudent(studentId, classId, authToken) {
     }
   }
 
-  // Also check if student has any recorded attendance marks in Log1
+  // Absence-only storage: a student who was always present has no AttendanceRecords rows.
+  // They still have attendance on file if any session was held for their class while enrolled.
   if (!hasRecords) {
-    const logSheet = ss.getSheetByName(SHEET_LOG_COLUMNAR);
-    if (logSheet && logSheet.getLastRow() >= 2 && logSheet.getLastColumn() >= 5) {
-      const lastRow = logSheet.getLastRow();
-      const lastCol = logSheet.getLastColumn();
-      const lData = logSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
-      for (let r = 0; r < lData.length; r++) {
-        const lReg = lData[r][0] ? lData[r][0].toString().trim().toUpperCase() : '';
-        if (lReg === regNo.toUpperCase()) {
-          for (let c = 4; c < lastCol; c++) {
-            const mark = lData[r][c] ? lData[r][c].toString().trim() : '';
-            if (mark === 'P' || mark === 'A' || mark === 'L') {
-              hasRecords = true;
-              break;
-            }
-          }
+    const sessionsSheet = ss.getSheetByName(SHEET_SESSIONS);
+    if (sessionsSheet && sessionsSheet.getLastRow() >= 2) {
+      const sData = sessionsSheet.getRange(2, 1, sessionsSheet.getLastRow() - 1, 4).getValues();
+      for (let k = 0; k < sData.length; k++) {
+        const sClass = sData[k][3] ? sData[k][3].toString().trim().toLowerCase().replace(/\s+/g, '') : '';
+        if (sClass === foundClassNorm && isWithinEnrollment(formatGasDate(sData[k][1]), foundEnrollment)) {
+          hasRecords = true;
           break;
         }
       }
@@ -1799,6 +1795,9 @@ function removeStudent(studentId, classId, authToken) {
   if (hasRecords) {
     // Soft-deactivate so past attendance reports and session records remain 100% frozen, auditable, and intact
     studentsSheet.getRange(foundRow, foundStatusCol).setValue("Inactive");
+    // Periods from today onward are no longer counted for this student (absence-only storage would
+    // otherwise count every later period as Present).
+    studentsSheet.getRange(foundRow, foundLeftCol).setValue(todayGasDate());
     return {
       success: true,
       message: `Student "${studentName}" (${regNo}) has recorded attendance on file and was marked Inactive (removed from active class roster). Historical attendance records remain safely preserved.`
@@ -1932,11 +1931,19 @@ function getAttendanceReport(filter, authToken) {
     let absentCount = 0;
     let lateCount = 0;
     let presentCount = 0;
+    let countedSessions = 0;
     const statusMap = {};
 
     matchingSessions.forEach(sess => {
       const sessionId = sess.sessionId;
       const status = sMap.get(sessionId);
+      // Outside the student's JoinedOn/LeftOn window: not enrolled, so not counted.
+      // A stored A/L still wins (the student was actually marked in that period).
+      if (!status && !isWithinEnrollment(sess.date, s)) {
+        statusMap[sessionId] = '-';
+        return;
+      }
+      countedSessions++;
       if (status === 'A' || status === 'ABSENT') {
         absentCount++;
         statusMap[sessionId] = 'A';
@@ -1960,7 +1967,7 @@ function getAttendanceReport(filter, authToken) {
       present: presentCount,
       absent: absentCount,
       late: lateCount,
-      totalHours: totalSessionsCount,
+      totalHours: countedSessions,
       percentage: '0.00%',
       statusMap: statusMap
     });
@@ -1968,6 +1975,7 @@ function getAttendanceReport(filter, authToken) {
 
   // 4. Calculate Final Percentages and KPIs (Late is considered as Present)
   let totalAttendedSum = 0;
+  let countedStudents = 0;
   let belowThresholdCount = 0;
   let minThreshold = 75;
 
@@ -1988,14 +1996,18 @@ function getAttendanceReport(filter, authToken) {
     s.percentage = pct.toFixed(2) + '%';
     s.numericPercentage = pct;
 
-    totalAttendedSum += pct;
-    if (pct < minThreshold && s.totalHours > 0) {
-      belowThresholdCount++;
+    if (s.totalHours > 0) {
+      totalAttendedSum += pct;
+      countedStudents++;
+      if (pct < minThreshold) {
+        belowThresholdCount++;
+      }
     }
     return s;
   });
 
-  const averageClassPercentage = students.length > 0 ? (totalAttendedSum / students.length).toFixed(2) + '%' : '0.00%';
+  // Average only over students who were enrolled for at least one of the selected periods
+  const averageClassPercentage = countedStudents > 0 ? (totalAttendedSum / countedStudents).toFixed(2) + '%' : '0.00%';
 
   // Resolve Class Name
   let className = classId;
@@ -2171,6 +2183,7 @@ function buildRegisterPdfHtml(data, orientation) {
         let cellStyle = 'text-align: center; font-weight: bold; color: #15803d; background-color: #f0fdf4;';
         if (st === 'A') cellStyle = 'text-align: center; font-weight: 800; color: #b91c1c; background-color: #fee2e2;';
         else if (st === 'L') cellStyle = 'text-align: center; font-weight: bold; color: #b45309; background-color: #fef3c7;';
+        else if (st === '-') cellStyle = 'text-align: center; color: #94a3b8; background-color: #ffffff;';
         rowHtml += `<td style="${cellStyle}">${st}</td>`;
       });
 
@@ -2466,24 +2479,6 @@ function promoteBatch(payload, authToken) {
           break;
         }
       }
-
-      // Automatically preserve the previous batch's visual register sheet by renaming it with an archive stamp
-      try {
-        const sourceSheetName = getClassLogSheetName(sourceClassId);
-        const sourceSheet = ss.getSheetByName(sourceSheetName);
-        if (sourceSheet) {
-          const dateTag = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Kolkata", "yyyy_MM");
-          let archiveSheetName = `${sourceSheetName}_Archived_${dateTag}`;
-          let counter = 1;
-          while (ss.getSheetByName(archiveSheetName)) {
-            archiveSheetName = `${sourceSheetName}_Archived_${dateTag}_${counter++}`;
-          }
-          sourceSheet.setName(archiveSheetName.substring(0, 50));
-          Logger.log(`Archived previous batch columnar sheet: ${sourceSheetName} -> ${archiveSheetName}`);
-        }
-      } catch (archErr) {
-        Logger.log("Non-critical error archiving source columnar sheet: " + archErr);
-      }
     }
 
     // 3. Update current class of selected students in Students sheet
@@ -2499,31 +2494,10 @@ function promoteBatch(payload, authToken) {
 
       if (currentClass === sourceClassId && (studentIdSet.has(sId) || studentIdSet.has(regNo))) {
         studentsSheet.getRange(i + 1, 4).setValue(targetClassId);
+        // New class enrollment starts today, so the target class's earlier periods are not counted.
+        studentsSheet.getRange(i + 1, 8, 1, 2).setValues([[todayGasDate(), ""]]);
         updatedCount++;
       }
-    }
-
-    // 4. Update class in Log1 columnar register for promoted students
-    try {
-      const logSheet = ss.getSheetByName(SHEET_LOG_COLUMNAR);
-      if (logSheet && logSheet.getLastRow() >= 2) {
-        const lData = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getValues();
-        for (let r = 0; r < lData.length; r++) {
-          const regNo = lData[r][0] ? lData[r][0].toString().trim() : '';
-          if (studentIdSet.has(regNo)) {
-            logSheet.getRange(r + 2, 4).setValue(targetClassName);
-          }
-        }
-      }
-    } catch (colPromoteErr) {
-      Logger.log("Non-critical error updating Log1 on promotion: " + colPromoteErr.toString());
-    }
-
-    // 5. Ensure Target Class dedicated columnar register sheet is created with promoted students
-    try {
-      ensureClassColumnarLogSheet(ss, targetClassId, targetClassName);
-    } catch (targetLogErr) {
-      Logger.log("Non-critical error creating target class columnar log: " + targetLogErr);
     }
 
     return {
@@ -2622,50 +2596,6 @@ function clearClassAttendanceData(classId, purgeMode, authToken) {
       }
     }
 
-    // 4. Clean up columns and rows in Log1 (Columnar register)
-    try {
-      const logSheet = ss.getSheetByName(SHEET_LOG_COLUMNAR);
-      if (logSheet) {
-        // Resolve className
-        let className = classId;
-        const classesSheet = ss.getSheetByName(SHEET_CLASSES);
-        if (classesSheet && classesSheet.getLastRow() >= 2) {
-          const cData = classesSheet.getDataRange().getValues();
-          for (let i = 1; i < cData.length; i++) {
-            if (cData[i][0] && cData[i][0].toString().trim() === classId) {
-              className = cData[i][1] ? cData[i][1].toString().trim() : classId;
-              break;
-            }
-          }
-        }
-
-        // Delete matching session columns from right to left
-        if (logSheet.getLastColumn() >= 5) {
-          const lastCol = logSheet.getLastColumn();
-          const headers = logSheet.getRange(1, 1, 1, lastCol).getValues()[0];
-          for (let c = lastCol; c >= 5; c--) {
-            const h = headers[c - 1] ? headers[c - 1].toString().trim() : '';
-            if (h.endsWith(`- ${className}`) || h.endsWith(`- ${classId}`) || h.includes(`- ${classId}`)) {
-              logSheet.deleteColumn(c);
-            }
-          }
-        }
-
-        // If complete purge, also delete student rows from Log1
-        if (purgeMode === 'class_and_attendance' && logSheet.getLastRow() >= 2) {
-          const lData = logSheet.getRange(2, 4, logSheet.getLastRow() - 1, 1).getValues();
-          for (let r = lData.length - 1; r >= 0; r--) {
-            const studentClass = lData[r][0] ? lData[r][0].toString().trim() : '';
-            if (studentClass === className || studentClass === classId) {
-              logSheet.deleteRow(r + 2);
-            }
-          }
-        }
-      }
-    } catch (colClearErr) {
-      Logger.log("Non-critical error clearing Log1: " + colClearErr.toString());
-    }
-
     return {
       success: true,
       message: `Cleared ${sessionIdsToDelete.size} attendance sessions for class "${classId}".` + 
@@ -2681,469 +2611,10 @@ function clearClassAttendanceData(classId, purgeMode, authToken) {
 }
 
 /**
- * ==========================================================
- * COLUMNAR REGISTER SYNC UTILITIES (LOG1)
- * Keeps a real-time, visual, horizontal attendance register
- * matching the original Log1 format:
- * - Col A: Register No
- * - Col B: Name
- * - Col C: Roll No
- * - Col D: Class
- * - Col E+: Date - Period - Faculty - Class
- * ==========================================================
- */
-
-/**
- * Normalizes and returns a clean, sheet-safe name for a class's dedicated log sheet.
- * e.g., "Log_FYUG_S2", "Log_FYUG_S4", "Log_FYUG_S6"
- * @param {string} classId
- * @param {string} [className]
- * @returns {string}
- */
-function getClassLogSheetName(classId, className) {
-  let label = (className || classId || '').trim();
-  if (!label) label = classId || 'Class';
-  let clean = label.replace(/[:\\/?*\[\]']/g, '').replace(/\s+/g, '_');
-  if (!clean.toUpperCase().startsWith('LOG_')) {
-    clean = 'Log_' + clean;
-  }
-  return clean.substring(0, 50);
-}
-
-/**
- * Ensures a dedicated columnar register sheet exists for a specific class (e.g. Log_FYUG_S2)
- * containing all active students enrolled in this class, sorted in Roll No order.
- * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
- * @param {string} classId
- * @param {string} [className]
- * @returns {GoogleAppsScript.Spreadsheet.Sheet}
- */
-function ensureClassColumnarLogSheet(ss, classId, className) {
-  if (!classId) return null;
-  const sheetName = getClassLogSheetName(classId, className);
-  let classLogSheet = ss.getSheetByName(sheetName);
-  if (!classLogSheet) {
-    classLogSheet = ss.insertSheet(sheetName);
-    classLogSheet.getRange(1, 1, 1, 4).setValues([["Register No", "Name", "Roll No", "Department"]]).setFontWeight("bold");
-    classLogSheet.setFrozenRows(1);
-    classLogSheet.setFrozenColumns(4);
-  }
-
-  // Get active students for this class (sorted by roll number)
-  const students = getStudentsByClass(classId, false);
-  if (!students || students.length === 0) return classLogSheet;
-
-  const lastRow = classLogSheet.getLastRow();
-  const existingRegMap = new Map(); // regNo -> row index (1-based)
-  if (lastRow >= 2) {
-    const existing = classLogSheet.getRange(2, 1, lastRow - 1, 4).getValues();
-    existing.forEach((r, idx) => {
-      const reg = r[0] ? r[0].toString().trim().toUpperCase() : '';
-      if (reg) existingRegMap.set(reg, idx + 2);
-    });
-  }
-
-  const rowsToAppend = [];
-  students.forEach(st => {
-    const reg = (st.regNo || '').toString().trim().toUpperCase();
-    if (!reg) return;
-    if (existingRegMap.has(reg)) {
-      const rowIdx = existingRegMap.get(reg);
-      classLogSheet.getRange(rowIdx, 2, 1, 3).setValues([[st.name, st.rollNo, st.department || '']]);
-    } else {
-      rowsToAppend.push([st.regNo, st.name, st.rollNo, st.department || '']);
-    }
-  });
-
-  if (rowsToAppend.length > 0) {
-    classLogSheet.getRange(classLogSheet.getLastRow() + 1, 1, rowsToAppend.length, 4).setValues(rowsToAppend);
-  }
-
-  return classLogSheet;
-}
-
-/**
- * Synchronizes an attendance session to the dedicated per-class columnar register sheet (e.g. Log_FYUG_S2).
- * Appends or updates the session column with P / A / L marks for all students in that class.
- * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
- * @param {Object} sessionInfo { dateString, period, classId, subject, facultyEmail, records }
- */
-function syncSessionToClassColumnarLog(ss, sessionInfo) {
-  const classId = (sessionInfo.classId || '').trim();
-  if (!classId) return;
-
-  // Resolve Class Name
-  const classesSheet = ss.getSheetByName(SHEET_CLASSES);
-  let className = classId;
-  if (classesSheet && classesSheet.getLastRow() >= 2) {
-    const cData = classesSheet.getRange(2, 1, classesSheet.getLastRow() - 1, 2).getValues();
-    for (let i = 0; i < cData.length; i++) {
-      if (cData[i][0] && cData[i][0].toString().trim() === classId) {
-        className = cData[i][1] ? cData[i][1].toString().trim() : classId;
-        break;
-      }
-    }
-  }
-
-  const classLogSheet = ensureClassColumnarLogSheet(ss, classId, className);
-  if (!classLogSheet) return;
-
-  // Resolve Faculty Display Name
-  let facultyDisplay = sessionInfo.facultyEmail || 'Faculty';
-  const usersSheet = ss.getSheetByName(SHEET_USERS);
-  if (usersSheet && usersSheet.getLastRow() >= 2) {
-    const uData = usersSheet.getRange(2, 1, usersSheet.getLastRow() - 1, 2).getValues();
-    for (let i = 0; i < uData.length; i++) {
-      if (uData[i][0] && uData[i][0].toString().toLowerCase().trim() === (sessionInfo.facultyEmail || '').toLowerCase().trim()) {
-        facultyDisplay = uData[i][1] ? uData[i][1].toString().trim() : uData[i][0];
-        break;
-      }
-    }
-  }
-
-  const dateString = sessionInfo.dateString;
-  const period = sessionInfo.period;
-  const subject = (sessionInfo.subject || '').trim();
-  const records = sessionInfo.records || [];
-
-  // Header format: Date - Period - Faculty (Subject)
-  const targetHeader = `${dateString} - ${period} - ${facultyDisplay}${subject ? ' (' + subject + ')' : ''}`;
-  const headerPrefix = `${dateString} - ${period} - `;
-
-  // Read existing headers
-  const maxCols = Math.max(classLogSheet.getLastColumn(), 4);
-  const headerRow = classLogSheet.getRange(1, 1, 1, maxCols).getValues()[0];
-
-  let colToWrite = -1;
-  for (let c = 4; c < headerRow.length; c++) {
-    const h = headerRow[c] ? headerRow[c].toString().trim() : '';
-    if (h === targetHeader || h.startsWith(headerPrefix)) {
-      colToWrite = c + 1;
-      break;
-    }
-  }
-
-  if (colToWrite === -1) {
-    colToWrite = Math.max(classLogSheet.getLastColumn() + 1, 5);
-  }
-
-  // Set the header
-  classLogSheet.getRange(1, colToWrite).setValue(targetHeader).setFontWeight("bold");
-
-  // Read all student RegNos from this class sheet
-  const lastRow = classLogSheet.getLastRow();
-  if (lastRow < 2) return;
-
-  const regNos = classLogSheet.getRange(2, 1, lastRow - 1, 1).getValues().flat();
-  const statusMap = new Map();
-  records.forEach(r => {
-    const reg = (r.regNo || '').toString().trim().toUpperCase();
-    if (reg) statusMap.set(reg, (r.status || 'P').toString().trim().toUpperCase());
-  });
-
-  // Prepare column values: every student in this class defaults to 'P' if not marked A or L
-  const colValues = regNos.map(reg => {
-    const cleanReg = reg ? reg.toString().trim().toUpperCase() : '';
-    return [statusMap.get(cleanReg) || 'P'];
-  });
-
-  // Bulk write
-  classLogSheet.getRange(2, colToWrite, colValues.length, 1).setValues(colValues).setHorizontalAlignment("center");
-  Logger.log(`Successfully synced session to ${classLogSheet.getName()} column ${colToWrite} (${targetHeader})`);
-}
-
-/**
- * Backfills past attendance sessions into the per-class columnar register sheets.
- * Ensures historical sessions appear immediately in Log_FYUG_S2, Log_FYUG_S4, Log_FYUG_S6.
- * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
- */
-function backfillClassColumnarSheets(ss) {
-  const sessionsSheet = ss.getSheetByName(SHEET_SESSIONS);
-  const recordsSheet = ss.getSheetByName(SHEET_RECORDS);
-  if (!sessionsSheet || sessionsSheet.getLastRow() < 2) return;
-
-  const sData = sessionsSheet.getRange(2, 1, sessionsSheet.getLastRow() - 1, 9).getValues();
-  if (sData.length === 0) return;
-
-  // Build map of sessionId -> records [{ regNo, studentId, status }]
-  const sessionRecordsMap = new Map();
-  if (recordsSheet && recordsSheet.getLastRow() >= 2) {
-    const rData = recordsSheet.getRange(2, 1, recordsSheet.getLastRow() - 1, 5).getValues();
-    rData.forEach(r => {
-      const sessId = r[1] ? r[1].toString().trim() : '';
-      if (!sessId) return;
-      if (!sessionRecordsMap.has(sessId)) {
-        sessionRecordsMap.set(sessId, []);
-      }
-      sessionRecordsMap.get(sessId).push({
-        studentId: r[2] ? r[2].toString().trim() : '',
-        regNo: r[3] ? r[3].toString().trim() : '',
-        status: r[4] ? r[4].toString().trim().toUpperCase() : 'P'
-      });
-    });
-  }
-
-  sData.forEach(row => {
-    const sId = row[0] ? row[0].toString().trim() : '';
-    const dateStr = formatGasDate(row[1]);
-    const period = row[2] ? row[2].toString().trim() : '';
-    const classId = row[3] ? row[3].toString().trim() : '';
-    const subject = row[4] ? row[4].toString().trim() : '';
-    const facultyEmail = row[5] ? row[5].toString().trim() : '';
-
-    if (!classId || !dateStr || !period) return;
-
-    const records = sessionRecordsMap.get(sId) || [];
-    syncSessionToClassColumnarLog(ss, {
-      dateString: dateStr,
-      period: period,
-      classId: classId,
-      subject: subject,
-      facultyEmail: facultyEmail,
-      records: records
-    });
-  });
-}
-
-/**
- * Ensures all active classes have their dedicated columnar log sheets created and up-to-date.
- * Also backfills previous attendance sessions into the per-class sheets.
- * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
- */
-function ensureAllClassColumnarSheets(ss) {
-  const classesSheet = ss.getSheetByName(SHEET_CLASSES);
-  const classesToEnsure = [];
-
-  if (classesSheet && classesSheet.getLastRow() >= 2) {
-    const cData = classesSheet.getRange(2, 1, classesSheet.getLastRow() - 1, 4).getValues();
-    cData.forEach(r => {
-      const cId = r[0] ? r[0].toString().trim() : '';
-      const cName = r[1] ? r[1].toString().trim() : cId;
-      const status = r[3] ? r[3].toString().trim() : 'Active';
-      if (cId && status.toLowerCase() === 'active') {
-        classesToEnsure.push({ classId: cId, className: cName });
-      }
-    });
-  }
-
-  // Ensure canonical classes are included
-  ['fyug_s2', 'fyug_s4', 'fyug_s6'].forEach(canonId => {
-    if (!classesToEnsure.some(c => c.classId.toLowerCase() === canonId)) {
-      classesToEnsure.push({ classId: canonId, className: canonId.toUpperCase() });
-    }
-  });
-
-  // Ensure sheet for each class
-  classesToEnsure.forEach(c => {
-    try {
-      ensureClassColumnarLogSheet(ss, c.classId, c.className);
-    } catch (e) {
-      Logger.log(`Error ensuring columnar sheet for ${c.classId}: ${e}`);
-    }
-  });
-
-  // Backfill historical sessions into per-class sheets
-  try {
-    backfillClassColumnarSheets(ss);
-  } catch (bfErr) {
-    Logger.log("Non-critical error in backfillClassColumnarSheets: " + bfErr);
-  }
-}
-
-/**
- * Ensures Log1 columnar sheet exists and contains all active students.
- * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
- * @returns {GoogleAppsScript.Spreadsheet.Sheet}
- */
-function ensureColumnarLogStudents(ss) {
-  let logSheet = ss.getSheetByName(SHEET_LOG_COLUMNAR);
-  if (!logSheet) {
-    logSheet = ss.insertSheet(SHEET_LOG_COLUMNAR);
-    logSheet.getRange(1, 1, 1, 4).setValues([["Register No", "Name", "Roll No", "Class"]]).setFontWeight("bold");
-    logSheet.setFrozenRows(1);
-    logSheet.setFrozenColumns(4);
-  }
-
-  const studentsSheet = ss.getSheetByName(SHEET_STUDENTS);
-  const classesSheet = ss.getSheetByName(SHEET_CLASSES);
-  if (!studentsSheet || studentsSheet.getLastRow() < 2) return logSheet;
-
-  // Build ClassId -> ClassName map
-  const classMap = new Map();
-  if (classesSheet && classesSheet.getLastRow() >= 2) {
-    const cData = classesSheet.getRange(2, 1, classesSheet.getLastRow() - 1, 2).getValues();
-    cData.forEach(r => {
-      const cId = r[0] ? r[0].toString().trim() : '';
-      const cName = r[1] ? r[1].toString().trim() : cId;
-      if (cId) classMap.set(cId, cName);
-    });
-  }
-
-  // Get active students from Students sheet
-  const sData = studentsSheet.getRange(2, 1, studentsSheet.getLastRow() - 1, 6).getValues();
-  const dbStudents = [];
-  sData.forEach(r => {
-    const col0 = r[0] ? r[0].toString().trim() : '';
-    const isSevenCol = col0.startsWith('STU_');
-    const regNo = (isSevenCol ? (r[1] || '') : col0).toString().trim();
-    const name = (isSevenCol ? (r[2] || '') : (r[1] || '')).toString().trim();
-    const classId = (isSevenCol ? (r[3] || '') : (r[2] || '')).toString().trim();
-    const rollNo = (isSevenCol ? (r[4] || '') : (r[3] || '')).toString().trim();
-    const status = (isSevenCol ? (r[5] || '') : (r[4] || '')).toString().trim();
-    const className = classMap.get(classId) || classId;
-
-    if (regNo && status.toLowerCase() === 'active') {
-      dbStudents.push({ regNo, name, rollNo, className });
-    }
-  });
-
-  // Check students currently in Log1
-  const lastLogRow = logSheet.getLastRow();
-  const existingRegNoRowMap = new Map();
-
-  if (lastLogRow >= 2) {
-    const existingLogData = logSheet.getRange(2, 1, lastLogRow - 1, 4).getValues();
-    existingLogData.forEach((r, idx) => {
-      const regNo = r[0] ? r[0].toString().trim() : '';
-      if (regNo) {
-        existingRegNoRowMap.set(regNo, idx + 2);
-      }
-    });
-  }
-
-  const newRows = [];
-  dbStudents.forEach(st => {
-    if (!existingRegNoRowMap.has(st.regNo)) {
-      newRows.push([st.regNo, st.name, st.rollNo, st.className]);
-    } else {
-      const rowNum = existingRegNoRowMap.get(st.regNo);
-      logSheet.getRange(rowNum, 2, 1, 3).setValues([[st.name, st.rollNo, st.className]]);
-    }
-  });
-
-  if (newRows.length > 0) {
-    logSheet.getRange(logSheet.getLastRow() + 1, 1, newRows.length, 4).setValues(newRows);
-  }
-
-  return logSheet;
-}
-
-/**
- * Synchronizes an attendance session to the master Log1 sheet.
- * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
- * @param {Object} sessionInfo
- */
-function syncSessionToMasterLog1(ss, sessionInfo) {
-  const logSheet = ensureColumnarLogStudents(ss);
-  if (!logSheet) return;
-
-  const dateString = sessionInfo.dateString;
-  const period = sessionInfo.period;
-  const classId = sessionInfo.classId;
-  const records = sessionInfo.records || [];
-
-  // Resolve Class Name
-  const classesSheet = ss.getSheetByName(SHEET_CLASSES);
-  let className = classId;
-  if (classesSheet && classesSheet.getLastRow() >= 2) {
-    const cData = classesSheet.getRange(2, 1, classesSheet.getLastRow() - 1, 2).getValues();
-    for (let i = 0; i < cData.length; i++) {
-      if (cData[i][0] && cData[i][0].toString().trim() === classId) {
-        className = cData[i][1] ? cData[i][1].toString().trim() : classId;
-        break;
-      }
-    }
-  }
-
-  // Resolve Faculty Display Name
-  let facultyDisplay = sessionInfo.facultyEmail || 'Faculty';
-  const usersSheet = ss.getSheetByName(SHEET_USERS);
-  if (usersSheet && usersSheet.getLastRow() >= 2) {
-    const uData = usersSheet.getRange(2, 1, usersSheet.getLastRow() - 1, 2).getValues();
-    for (let i = 0; i < uData.length; i++) {
-      if (uData[i][0] && uData[i][0].toString().toLowerCase().trim() === (sessionInfo.facultyEmail || '').toLowerCase().trim()) {
-        facultyDisplay = uData[i][1] ? uData[i][1].toString().trim() : uData[i][0];
-        break;
-      }
-    }
-  }
-
-  // Construct column header (Original format: Date - Period - Faculty - Class)
-  const targetHeader = `${dateString} - ${period} - ${facultyDisplay} - ${className}`;
-  const headerPrefix = `${dateString} - ${period} - `;
-
-  // Read existing headers
-  const maxCols = Math.max(logSheet.getLastColumn(), 4);
-  const headerRow = logSheet.getRange(1, 1, 1, maxCols).getValues()[0];
-
-  let colToWrite = -1;
-  for (let c = 4; c < headerRow.length; c++) {
-    const h = headerRow[c] ? headerRow[c].toString().trim() : '';
-    if (h === targetHeader || (h.startsWith(headerPrefix) && (h.endsWith(`- ${className}`) || h.endsWith(`- ${classId}`)))) {
-      colToWrite = c + 1; // 1-based column index
-      break;
-    }
-  }
-
-  if (colToWrite === -1) {
-    colToWrite = Math.max(logSheet.getLastColumn() + 1, 5);
-  }
-
-  // Set the header
-  logSheet.getRange(1, colToWrite).setValue(targetHeader).setFontWeight("bold");
-
-  // Read all student RegNos from Log1
-  const lastRow = logSheet.getLastRow();
-  if (lastRow < 2) return;
-
-  const regNos = logSheet.getRange(2, 1, lastRow - 1, 1).getValues().flat();
-  const statusMap = new Map();
-  records.forEach(r => {
-    const reg = (r.regNo || '').toString().trim();
-    if (reg) statusMap.set(reg, (r.status || 'P').toString().trim().toUpperCase());
-  });
-
-  // Prepare column values for all students in Log1
-  const colValues = regNos.map(reg => {
-    const cleanReg = reg ? reg.toString().trim() : '';
-    if (statusMap.has(cleanReg)) {
-      return [statusMap.get(cleanReg)];
-    }
-    return ['']; // Leave empty if student is not in this session/class
-  });
-
-  // Write all student statuses in one bulk operation
-  logSheet.getRange(2, colToWrite, colValues.length, 1).setValues(colValues).setHorizontalAlignment("center");
-  Logger.log(`Successfully synced session to Log1 column ${colToWrite} (${targetHeader})`);
-}
-
-/**
- * Synchronizes an attendance session to both the dedicated per-class columnar register sheet
- * (e.g. Log_FYUG_S2) and the master combined Log1 sheet.
- * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
- * @param {Object} sessionInfo { dateString, period, classId, subject, facultyEmail, records }
- */
-function syncSessionToColumnarLog(ss, sessionInfo) {
-  // 1. Sync to dedicated per-class register sheet (Log_FYUG_S2, Log_FYUG_S4, Log_FYUG_S6)
-  try {
-    syncSessionToClassColumnarLog(ss, sessionInfo);
-  } catch (clsErr) {
-    Logger.log("Non-critical error syncing to class columnar log: " + clsErr.toString());
-  }
-
-  // 2. Also sync to master combined Log1 sheet for backward compatibility
-  try {
-    syncSessionToMasterLog1(ss, sessionInfo);
-  } catch (log1Err) {
-    Logger.log("Non-critical error syncing to master Log1: " + log1Err.toString());
-  }
-}
-
-/**
  * Bulk updates student records (RegNo, Name, RollNo, Department) for a class from an exported Excel file.
  * Matches each student by their permanent immutable StudentId (or old RegNo if key missing).
  * The underlying StudentId primary key is NEVER modified, ensuring 100% of past attendance
- * records in AttendanceRecords and Log1 remain intact and connected.
+ * records in AttendanceRecords remain intact and connected.
  * @param {string} classId
  * @param {Array<Object>} updatedStudentsList [{ studentKey, regNo, name, rollNo, department, oldRegNo }]
  * @returns {Object} { success: boolean, message: string, updatedCount: number }
@@ -3232,7 +2703,7 @@ function bulkUpdateStudentRoster(classId, updatedStudentsList, authToken) {
       }
     });
 
-    // If any Register Numbers changed, sync AttendanceRecords and Log1
+    // If any Register Numbers changed, sync the RegNo column in AttendanceRecords
     if (regNoChanges.length > 0) {
       // 1. Sync AttendanceRecords (Col 4 is RegNo)
       const recordsSheet = ss.getSheetByName(SHEET_RECORDS);
@@ -3254,31 +2725,6 @@ function bulkUpdateStudentRoster(classId, updatedStudentsList, authToken) {
             recordsSheet.getRange(j + 2, 4).setValue(stuIdToNewReg.get(recRegNo));
           }
         }
-      }
-
-      // 2. Sync Log1 (Col 1 is Register No, Col 2 is Name, Col 3 is Roll No)
-      try {
-        const logSheet = ss.getSheetByName(SHEET_LOG_COLUMNAR);
-        if (logSheet && logSheet.getLastRow() >= 2) {
-          const lData = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getValues();
-          const oldRegToNewObj = new Map();
-          regNoChanges.forEach(c => {
-            const match = updatedStudentsList.find(u => u.regNo && u.regNo.toUpperCase() === c.newRegNo);
-            if (match) {
-              oldRegToNewObj.set(c.oldRegNo, { newRegNo: c.newRegNo, name: match.name, rollNo: match.rollNo });
-            }
-          });
-
-          for (let k = 0; k < lData.length; k++) {
-            const lReg = lData[k][0] ? lData[k][0].toString().trim().toUpperCase() : '';
-            if (oldRegToNewObj.has(lReg)) {
-              const upd = oldRegToNewObj.get(lReg);
-              logSheet.getRange(k + 2, 1, 1, 3).setValues([[upd.newRegNo, upd.name, upd.rollNo]]);
-            }
-          }
-        }
-      } catch (logErr) {
-        Logger.log("Non-critical error updating Log1 in bulkUpdate: " + logErr);
       }
     }
 

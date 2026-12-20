@@ -3502,6 +3502,7 @@
             let cellClass = 'font-bold text-emerald-700 bg-emerald-50/50';
             if (status === 'A') cellClass = 'font-extrabold text-rose-700 bg-rose-100/80';
             else if (status === 'L') cellClass = 'font-bold text-amber-700 bg-amber-100/80';
+            else if (status === '-') cellClass = 'text-slate-400 bg-white';
             return `<td class="border border-slate-800 px-1 py-1 text-center font-mono ${cellClass}">${status}</td>`;
           }).join('')}
                         ${isLastChunk ? `

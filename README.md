@@ -9,49 +9,38 @@ Live Web App URL: https://script.google.com/macros/s/AKfycbxScxEhMYpky7FzhwwjQoa
 
 ---
 
-## 1. The Hybrid Architecture (Option A: Best of Both Worlds)
+## 1. Data Model: One Copy, Absentees Only
 
-The system pairs a **relational, tamper-proof backend database** with an **automatically synchronized visual columnar register (`Log1`)**:
+Attendance is stored **once**, in two sheets. Every register, report and PDF is generated from them on demand.
 
 ```mermaid
 flowchart TD
     UI["Web App: Faculty Submits Period Attendance"]
-    
-    subgraph Relational_Engine ["Backend Engine (Speed, Safe Promotion, Past Edits)"]
-        Sess["AttendanceSessions Sheet"]
-        Recs["AttendanceRecords Sheet"]
-    end
-    
-    subgraph Visual_Register ["Visual Human Register (Original Format)"]
-        Log1["Log1 Sheet: Columns added per Period (Date - Period - Faculty - Class)"]
-    end
-    
-    UI -->|Record ID Lock| Sess
-    UI -->|Upsert Status| Recs
-    UI -->|Auto-Sync Columns| Log1
+    Sess["AttendanceSessions: one row per period held (Date, Period, Class, Subject, Faculty)"]
+    Recs["AttendanceRecords: one row per Absent / Late student only"]
+    Stu["Students: roster with JoinedOn / LeftOn dates"]
+    Out["Reports, Register PDF, Excel export (built on demand)"]
 
-    classDef ui fill:#f1f5f9,stroke:#64748b,stroke-width:2px;
-    classDef engine fill:#e0f2fe,stroke:#0284c7,stroke-width:2px;
-    classDef visual fill:#dcfce7,stroke:#16a34a,stroke-width:2px;
-
-    class UI ui;
-    class Sess,Recs engine;
-    class Log1 visual;
+    UI -->|Upsert period| Sess
+    UI -->|Upsert A / L, delete if changed to P| Recs
+    Sess --> Out
+    Recs --> Out
+    Stu --> Out
 ```
 
-### Why This is Ideal:
-1. **Direct Google Sheets Viewing**:
-   Whenever a faculty member or HOD opens the Google Sheet directly on a phone or laptop, the `Log1` sheet displays a physical, horizontal register book:
-   - **Col A:** `Register No`
-   - **Col B:** `Name`
-   - **Col C:** `Roll No`
-   - **Col D:** `Class`
-   - **Col E, F, G...:** `2026-11-20 - Period 1 - Prof. Smith - S1 FYUGP Botany` with student attendance cells marked `P`, `A`, or `L`.
-2. **Zero Inconsistency on Edits**:
-   If a faculty member edits an earlier period in the web app, the backend updates `AttendanceRecords` **and immediately updates that exact period column in `Log1`**.
-3. **Infinite Scalability**:
-   - Google Sheets has a capacity of **10,000,000 cells**.
-   - An entire academic year of attendance uses only $\approx 1.2\%$ of this limit.
+### How Present is derived
+- A student is **Present** for a period when the period exists in `AttendanceSessions`, the student was enrolled in that class on that date, and there is **no** `A`/`L` row for them in `AttendanceRecords`.
+- **Enrollment window** (`Students` columns `JoinedOn`, `LeftOn`, format `YYYY-MM-DD`):
+  - `JoinedOn` is the first date the student counts. Blank means "from the start".
+  - `LeftOn` is the first date the student **no longer** counts. Blank means "still enrolled".
+  - Periods outside the window are shown as `-` in registers and are not counted in the student's hours or percentage.
+- The app fills these automatically:
+  - **Add Student** sets `JoinedOn` to today (edit the cell to backdate).
+  - **Remove Student** (soft-deactivate) sets `LeftOn` to today.
+  - **Promotion** sets `JoinedOn` to today and clears `LeftOn`.
+  - **Reactivate** or **re-import** clears `LeftOn`.
+
+> The old `Log1` and `Log_<Class>` register sheets are no longer written or read. They can be deleted from the spreadsheet once you no longer need them for reference.
 
 ---
 
@@ -70,8 +59,8 @@ When a cohort finishes a semester (e.g., **S1 FYUGP Botany** $\rightarrow$ **S2 
    - When marking attendance for **S2 FYUGP Botany**, only students currently enrolled in S2 appear, starting fresh with zero hours and no overlapping sessions.
 5. **Class Archiving**:
    Selecting *"Archive source class"* marks the old semester as `Archived` in the `Classes` sheet. It immediately hides the completed class from daily period marking dropdowns while remaining available in the Reports tab for official auditing.
-6. **Automatic `Log1` Class Update**:
-   Upon promotion, Column D (`Class`) in `Log1` is automatically updated to the new class name for all promoted students.
+6. **Enrollment Dates on Promotion**:
+   Promoted students get `JoinedOn` = promotion date in `Students`, so the target class's earlier periods are not counted for them.
 7. **Re-using Archived Class Names for New Batches**:
    When the next academic intake arrives, the archived class name (e.g. `S1 FYUGP Botany`) is clearly listed under `<optgroup label="Archived Classes (Reactivate for New Batch)">` in the **Import Tab**.
    - Selecting it and uploading the new student roster automatically switches the class status back to **Active**.
@@ -84,10 +73,10 @@ When a cohort finishes a semester (e.g., **S1 FYUGP Botany** $\rightarrow$ **S2 
 
 For year-end cleanup or testing environments, administrators have access to safe, class-isolated reset tools:
 
-| Mode | Impact on Attendance | Impact on Student Roster | Impact on Class Definition | Impact on `Log1` |
-| :--- | :--- | :--- | :--- | :--- |
-| **Clear Attendance Sessions Only** | Deletes all marked sessions and records for this class. | **Preserved 100%** (Students stay enrolled in class). | **Preserved 100%**. | Removes period columns for this class in `Log1`. |
-| **Complete Purge** | Deletes all marked sessions and records for this class. | **Deleted** (Students enrolled in this class are removed). | **Deleted** (Class removed from system). | Deletes columns and student rows for this class in `Log1`. |
+| Mode | Impact on Attendance | Impact on Student Roster | Impact on Class Definition |
+| :--- | :--- | :--- | :--- |
+| **Clear Attendance Sessions Only** | Deletes all marked sessions and records for this class. | **Preserved 100%** (Students stay enrolled in class). | **Preserved 100%**. |
+| **Complete Purge** | Deletes all marked sessions and records for this class. | **Deleted** (Students enrolled in this class are removed). | **Deleted** (Class removed from system). |
 
 ### Safety Protections:
 - **Strict Isolation**: Records belonging to other classes are never touched.
@@ -134,7 +123,7 @@ Three clean Excel roster files have been extracted from official University Exam
 - **Clean Student Management**: Dedicated tab (`👥 Edit Students`) designed for both **Faculty** and **Admin**.
 - **Real-Time Search & Roster Count**: Filter students instantly across active and archived cohorts by Student Name, Register Number, or Roll Number.
 - **In-Place Record Correction**: Clicking *"Edit"* (or ✏️) opens the *Edit Student Record* modal to fix typos in `Reg No`, `Name`, or `Roll No`.
-- **Permanent System UUID Keying**: Records are bound to an immutable `studentId`, guaranteeing that correcting a typo never breaks past attendance records or `Log1` registers.
+- **Permanent System UUID Keying**: Records are bound to an immutable `studentId`, guaranteeing that correcting a typo never breaks past attendance records.
 
 ### 3. Clean Import Roster Tab (`tab-import`)
 - Roster management has been cleanly separated: the Import tab now focuses purely on uploading rosters via Excel/CSV with drag-and-drop, smart column detection, preview, and automatic one-click navigation to the Student Directory upon import completion.
@@ -175,7 +164,7 @@ D:\AttendanceAppSheet/
    - `AttendanceApp.html`
    - `ClientScript.html`
    - `appsscript.json` (Project Settings > Check "Show 'appsscript.json' manifest file in editor")
-4. In the Apps Script editor, run `setupDatabase()` once to create/verify all database sheets (`_Config`, `Users`, `Classes`, `Students`, `AttendanceSessions`, `AttendanceRecords`, `Log1`).
+4. In the Apps Script editor, run `setupDatabase()` once to create/verify all database sheets (`_Config`, `Users`, `Classes`, `Students`, `AttendanceSessions`, `AttendanceRecords`) and add the `JoinedOn` / `LeftOn` columns to `Students`.
 5. Click **Deploy** > **New deployment** > Select type: **Web app**:
    - **Execute as**: *User accessing the web app*
    - **Who has access**: *Anyone* (Access is controlled internally by Google Account email authentication in `Auth.gs`).
@@ -222,15 +211,14 @@ Google Sheets Menu Bar
 ### 2. Student Add & Remove with Permanent Historical Preservation
 - **Add Student**:
   - Use the `+ Add Student` button in the **Edit Tab**.
-  - Generates an immutable UUID key `STU_...`, checks for duplicates, enrolls the student into the class roster, and immediately syncs them to `Log1`.
+  - Generates an immutable UUID key `STU_...`, checks for duplicates, enrolls the student into the class roster with `JoinedOn` = today.
 - **Remove Student**:
   - Clicking **Remove** in the **Edit Tab** prompts for confirmation.
   - **Zero-Data-Loss Rule**:
-    - If the student has **any past attendance sessions on file** (in `AttendanceRecords` or marked in `Log1`), the student is soft-deactivated to `Status = "Inactive"`.
+    - If the student has **any past attendance sessions on file** (an `A`/`L` record, or any period held for their class while they were enrolled), the student is soft-deactivated to `Status = "Inactive"` and `LeftOn` is set to today, so later periods are not counted as Present.
     - The student is removed from daily attendance dropdowns and new session rosters, but **100% of their historical records remain intact**.
     - When viewing or editing an **existing/past attendance session**, the student is seamlessly reloaded with their recorded status (`P`/`A`/`L`) and an `Inactive (Past Record)` badge.
     - In **Attendance Reports**, any inactive student who attended classes during the filtered date range remains in the report, with their total hours and attendance percentage fully accounted for.
-    - In the visual columnar register (`Log1`), all past columns and attendance marks are permanently retained.
     - If a student had **zero recorded attendance**, their row is cleanly removed from the database.
 
 ---
@@ -264,5 +252,4 @@ Colleges often enroll new batches using temporary admission numbers (e.g. `ADM20
      - The underlying primary key (`StudentId`) is **never modified**.
      - `Students` sheet is updated with the new Register Numbers.
      - `AttendanceRecords` sheet updates the human-readable `RegNo` column, keeping all historical record IDs intact.
-     - `Log1` (visual columnar register) updates Column 1 (`Register No`), while **all historical period columns and past marks (`P`/`A`/`L`) remain completely preserved**.
 
